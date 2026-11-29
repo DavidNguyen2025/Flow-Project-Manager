@@ -19,17 +19,21 @@ function flowStateCacheInvalidate_(slot){try{flowStateCache_().remove(flowStateC
 function flowStateCacheGet_(slot){
  const c=flowStateCache_(),prefix=flowStateCachePrefix_(slot),meta=c.get(prefix+'META');
  if(!meta)return null;
- const n=Number(meta);if(!Number.isInteger(n)||n<1||n>80)return null;
+ const n=Number(meta);if(!Number.isInteger(n)||n<1||n>100)return null;
+ const keys=Array.from({length:n},(_,i)=>prefix+i),parts=c.getAll(keys);
+ if(!parts)return null;
  let json='';
- for(let i=0;i<n;i++){const part=c.get(prefix+i);if(part===null)return null;json+=part;}
+ for(const k of keys){const part=parts[k];if(part===undefined||part===null)return null;json+=part;}
  try{return JSON.parse(json);}catch(e){return null;}
 }
 function flowStateCachePutJson_(slot,json){
  try{
-  const c=flowStateCache_(),prefix=flowStateCachePrefix_(slot),chunk=80000,n=Math.ceil(json.length/chunk);
-  if(n<1||n>80)return;
-  // Publish chunks first and META last. Readers never see a partially-published generation.
-  for(let i=0;i<n;i++)c.put(prefix+i,json.slice(i*chunk,(i+1)*chunk),300);
+  const c=flowStateCache_(),prefix=flowStateCachePrefix_(slot),chunk=60000,n=Math.ceil(json.length/chunk);
+  if(n<1||n>100)return;
+  const values={};
+  for(let i=0;i<n;i++)values[prefix+i]=json.slice(i*chunk,(i+1)*chunk);
+  c.putAll(values,300);
+  // META last = publication barrier for readers.
   c.put(prefix+'META',String(n),300);
  }catch(e){console.warn('State cache put skipped: '+e.message);}
 }
@@ -59,46 +63,55 @@ function flowDeltaSheet_(create){
 }
 function flowDeltaReadAll_(){
  const sh=flowDeltaSheet_(false);
- if(!sh||sh.getLastRow()<2)return [];
- const started=Date.now(),rows=sh.getRange(2,1,sh.getLastRow()-1,3).getValues(),out=[];
+ if(!sh)return [];
+ const last=sh.getLastRow();if(last<2)return [];
+ const started=Date.now(),rows=sh.getRange(2,1,last-1,3).getValues(),out=[];
  for(const r of rows){
   if(!r[0]||!r[2])continue;
   try{out.push({revision:Number(r[0]),at:String(r[1]||''),payload:JSON.parse(String(r[2]))});}catch(e){}
  }
  flowPerfAdd_('deltaReplayMs',Date.now()-started);
- return out.sort((a,b)=>a.revision-b.revision);
+ return out;
 }
 function flowDeltaApply_(state){
  const rows=flowDeltaReadAll_();
  if(!rows.length)return state;
- const taskMap=new Map(state.data.tasks.map(t=>[t.id,t]));
+ const taskMap=new Map((state.data.tasks||[]).map(t=>[t.id,t]));
+ const historyAdds=[],notificationAdds=[],versionAdds=[];
+ let latest=state.revision;
  for(const row of rows){
-  if(!Number.isSafeInteger(row.revision)||row.revision<=state.revision)continue;
+  if(!Number.isSafeInteger(row.revision)||row.revision<=latest)continue;
   const p=row.payload||{};
   for(const t of p.tasks||[])taskMap.set(t.id,t);
-  state.data.tasks=[...taskMap.values()];
-  if(Array.isArray(p.history)&&p.history.length){
-   state.data.history=[...(state.data.history||[]),...p.history].slice(-200);
-  }
-  if(Array.isArray(p.notifications)&&p.notifications.length){
-   state.data.notifications=[...(state.data.notifications||[]),...p.notifications].slice(-2000);
-  }
-  if(Array.isArray(p.versions)&&p.versions.length){
-   state.versions=[...(state.versions||[]),...p.versions].slice(-2000);
-  }
-  state.revision=row.revision;
+  if(Array.isArray(p.history))historyAdds.push(...p.history);
+  if(Array.isArray(p.notifications))notificationAdds.push(...p.notifications);
+  if(Array.isArray(p.versions))versionAdds.push(...p.versions);
+  latest=row.revision;
  }
+ state.data.tasks=[...taskMap.values()];
+ if(historyAdds.length)state.data.history=[...(state.data.history||[]),...historyAdds].slice(-200);
+ if(notificationAdds.length)state.data.notifications=[...(state.data.notifications||[]),...notificationAdds].slice(-2000);
+ if(versionAdds.length)state.versions=[...(state.versions||[]),...versionAdds].slice(-2000);
+ state.revision=latest;
  return state;
 }
 function flowDeltaAppend_(revision,payload){
- const started=Date.now(),sh=flowDeltaSheet_(true),row=sh.getLastRow()+1;
+ const started=Date.now(),p=PropertiesService.getScriptProperties(),sh=flowDeltaSheet_(true);
+ let row=Number(p.getProperty('DELTA_NEXT_ROW')||0);
+ if(!Number.isSafeInteger(row)||row<2)row=Math.max(2,sh.getLastRow()+1);
+ // Reserve first: failure can leave a blank row, but can never overwrite a committed delta.
+ p.setProperty('DELTA_NEXT_ROW',String(row+1));
  sh.getRange(row,1,1,3).setValues([[revision,new Date().toISOString(),JSON.stringify(payload)]]);
  SpreadsheetApp.flush();
  flowPerfAdd_('deltaWriteMs',Date.now()-started);
 }
 function flowDeltaClear_(){
  const sh=flowDeltaSheet_(false);
- if(sh&&sh.getLastRow()>1)sh.getRange(2,1,sh.getLastRow()-1,3).clearContent();
+ if(sh){
+  const last=sh.getLastRow();
+  if(last>1)sh.getRange(2,1,last-1,3).clearContent();
+ }
+ PropertiesService.getScriptProperties().setProperty('DELTA_NEXT_ROW','2');
 }
 function flowDeltaCount_(){
  const sh=flowDeltaSheet_(false);
@@ -213,6 +226,16 @@ function flowSimpleTaskPatch_(changes){
  }
  return true;
 }
+function flowStaticValidateSimplePatch_(changes){
+ for(const c of changes||[]){
+  if(c.collection!=='tasks'||!c.after)continue;
+  const t=c.after;
+  text(t.title,300,true);text(t.description||'',10000);text(t.ownerId||'',100);
+  if(!['todo','doing','review','done'].includes(t.status)||!['urgent','high','normal','low'].includes(t.priority))throw authError('Trạng thái hoặc ưu tiên không hợp lệ.');
+  if(t.progress!==undefined&&(!Number.isInteger(t.progress)||t.progress<0||t.progress>100))throw authError('Tiến độ phải là số nguyên từ 0 đến 100.');
+  if(t.estimatedHours!==undefined&&(!Number.isFinite(t.estimatedHours)||t.estimatedHours<0||t.estimatedHours>100000))throw authError('Giờ công dự kiến không hợp lệ.');
+ }
+}
 function flowValidateSimpleTasks_(data,changes){
  const projectIds=new Set(data.projects.map(p=>p.id)),memberIds=new Set(data.members.map(m=>m.id));
  for(const c of changes){
@@ -232,16 +255,20 @@ function flowAuthorizeSimpleTasks_(current,next,user,changes){
  }
 }
 function flowRecordSimplePatch_(before,after,user,changes){
- const fieldsById=new Map(changes.map(c=>[c.id,flowPatchChangedKeys_(c.before,c.after)]));
  const historyChanges=[];
  for(const c of changes){
-  const fields=fieldsById.get(c.id)||[];
+  const fields=flowPatchChangedKeys_(c.before,c.after);
   if(fields.length)historyChanges.push({collection:'tasks',id:c.id,title:c.after.title,action:'edit',fields});
  }
  after.trash=before.trash||[];
  after.history=[...(before.history||[])];
- if(historyChanges.length)after.history.push({id:Utilities.getUuid(),at:new Date().toISOString(),actor:user.name,changes:historyChanges});
+ let item=null;
+ if(historyChanges.length){
+  item={id:Utilities.getUuid(),at:new Date().toISOString(),actor:user.name,changes:historyChanges};
+  after.history.push(item);
+ }
  after.history=after.history.slice(-200);
+ return item;
 }
 function flowPatchNeedsNotify_(changes){
  return changes.some(c=>c.collection==='tasks'&&c.before&&c.after&&c.before.ownerId!==c.after.ownerId);
@@ -254,12 +281,15 @@ function flowNotifyUsersCached_(){
  }catch(e){return users_();}
 }
 function flowVersionSimplePatch_(s,next,u,changes){
- const oldMap=new Map(s.data.tasks.map(t=>[t.id,t])),newMap=new Map(next.tasks.map(t=>[t.id,t]));
+ const added=[];
  for(const c of changes){
-  const old=oldMap.get(c.id),task=newMap.get(c.id);
-  if(old&&task&&!same(old,task))s.versions.push({id:Utilities.getUuid(),task_id:task.id,at:new Date().toISOString(),actor:u.name,payload:{before:old,after:task}});
+  if(!same(c.before,c.after)){
+   const item={id:Utilities.getUuid(),task_id:c.id,at:new Date().toISOString(),actor:u.name,payload:{before:c.before,after:c.after}};
+   s.versions.push(item);added.push(item);
+  }
  }
  s.versions=s.versions.slice(-2000);
+ return added;
 }
 function statePatchAtomic_(body,u){
  if(!Number.isSafeInteger(body.revision))throw authError('Thiếu revision.');
@@ -267,10 +297,11 @@ function statePatchAtomic_(body,u){
  if(body.changes.length===0)return publicState_(readState_(),u);
 
  const simple=flowSimpleTaskPatch_(body.changes);
+ if(simple)flowStaticValidateSimplePatch_(body.changes);
  const notifyUsers=flowPatchNeedsNotify_(body.changes)?flowNotifyUsersCached_():null;
 
  const lock=LockService.getScriptLock(),lockStarted=Date.now();let acquiredAt=0;
- let s=null,cacheJson=null,result=null;
+ let s=null,result=null;
  if(!lock.tryLock(20000))throw authError('Có người đang lưu, vui lòng thử lại.',409);
  acquiredAt=Date.now();flowPerfAdd_('lockWaitMs',acquiredAt-lockStarted);
  try{
@@ -281,29 +312,34 @@ function statePatchAtomic_(body,u){
    let t=Date.now();flowAuthorizeSimpleTasks_(s.data,next,u,body.changes);flowPerfAdd_('authorizeMs',Date.now()-t);
    t=Date.now();flowValidateSimpleTasks_(next,body.changes);flowPerfAdd_('validateMs',Date.now()-t);
 
-   const oldHistoryLen=(s.data.history||[]).length,oldNotifLen=(s.data.notifications||[]).length,oldVersionLen=(s.versions||[]).length;
-   t=Date.now();flowRecordSimplePatch_(s.data,next,u,body.changes);flowPerfAdd_('recordChangesMs',Date.now()-t);
-   if(notifyUsers){t=Date.now();notifyChanges(s.data,next,notifyUsers,new Set(body.changes.map(c=>c.id)));flowPerfAdd_('notifyMs',Date.now()-t);}
-   t=Date.now();flowVersionSimplePatch_(s,next,u,body.changes);flowPerfAdd_('versioningMs',Date.now()-t);
+   t=Date.now();const historyItem=flowRecordSimplePatch_(s.data,next,u,body.changes);flowPerfAdd_('recordChangesMs',Date.now()-t);
+
+   let notificationAdds=[];
+   if(notifyUsers){
+    const beforeIds=new Set((s.data.notifications||[]).map(n=>n.id).filter(Boolean));
+    t=Date.now();notifyChanges(s.data,next,notifyUsers,new Set(body.changes.map(c=>c.id)));flowPerfAdd_('notifyMs',Date.now()-t);
+    notificationAdds=(next.notifications||[]).filter(n=>!n.id||!beforeIds.has(n.id));
+   }
+
+   t=Date.now();const versionAdds=flowVersionSimplePatch_(s,next,u,body.changes);flowPerfAdd_('versioningMs',Date.now()-t);
 
    const newRevision=s.revision+1;
-   const changedIds=new Set(body.changes.map(c=>c.id));
    const deltaPayload={
-    tasks:next.tasks.filter(t=>changedIds.has(t.id)),
-    history:(next.history||[]).slice(oldHistoryLen),
-    notifications:(next.notifications||[]).slice(oldNotifLen),
-    versions:(s.versions||[]).slice(oldVersionLen)
+    tasks:body.changes.map(c=>c.after),
+    history:historyItem?[historyItem]:[],
+    notifications:notificationAdds,
+    versions:versionAdds
    };
 
-   // Durable append is the only Google Sheets write on the hot path.
+   // Durable journal write first.
    flowDeltaAppend_(newRevision,deltaPayload);
-
    s.data=next;s.revision=newRevision;
-   // Invalidate old active cache before unlocking; the next request either sees the
-   // new cache warmed below or reconstructs snapshot + DeltaLog.
+
+   // Publish the matching cache while still holding the write lock.
+   // This removes OPT08's post-unlock stale-cache race.
    const slot=PropertiesService.getScriptProperties().getProperty('ACTIVE')||'A';
    flowStateCacheInvalidate_(slot);
-   cacheJson=JSON.stringify(s);
+   flowStateCachePutJson_(slot,JSON.stringify(s));
   }else{
    result=commit_(s,next,u,body.changes,notifyUsers);
   }
@@ -313,11 +349,6 @@ function statePatchAtomic_(body,u){
  }
 
  if(result!==null)return result;
- // Cache warm and response projection happen after the critical section.
- if(cacheJson){
-  const slot=PropertiesService.getScriptProperties().getProperty('ACTIVE')||'A';
-  flowStateCachePutJson_(slot,cacheJson);
- }
  return publicState_(s,u);
 }
 function publicState_(s,u){const t=Date.now(),v=visibleState({data:s.data,revision:s.revision},u);flowPerfAdd_('responseBuildMs',Date.now()-t);return v;}
